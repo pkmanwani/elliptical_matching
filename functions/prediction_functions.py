@@ -18,6 +18,14 @@ from scipy.interpolate import RectBivariateSpline
 from scipy.stats import norm
 from scipy.integrate import simpson
 from scipy.integrate import odeint
+
+#Constants
+e0 = 1.602*10**(-19)
+m0 = 9.109*10**(-31)
+c = 299792458
+epsilon0 = 8.854*10**(-12)
+
+#Normalized focusing forces plasma
 def Kr(gamma):
     return 1/(2*gamma)
 
@@ -27,19 +35,18 @@ def Kx(xp, yp, gamma):
 def Ky(xp, yp, gamma):
     return 2*Kr(gamma)*(xp**2/yp**2)/(1+xp**2/yp**2)
 
+#Elliptical coordinates
+def cp(xp, yp):
+    return np.sqrt(xp**2 - yp**2)
+
+#Normalized matched beam
 def ab(xp, yp, gamma, epsx):
     return np.sqrt(1/np.sqrt(Kx(xp, yp, gamma))*epsx)
 
 def bb(xp, yp, gamma, epsy):
     return np.sqrt(1/np.sqrt(Ky(xp, yp, gamma))*epsy)
 
-
-def ce(xp, yp):
-    return np.sqrt(xp**2 - yp**2)
-def z(x, y, xp, yp):
-    return ((x**2-y**2-ce(xp, yp)**2)**2+4*x**2*y**2)**(1/4)
-
-
+#Fields inside elliptical structure
 def fex(x, y, x_p, y_p):
     return -x*y_p**2/(x_p**2+y_p**2)
 
@@ -49,40 +56,52 @@ def fey(x, y, x_p, y_p):
 def fez(x, y, x_p, y_p, x_pp, y_pp):
     psip = (x_p*y_p)/(x_p**2+y_p**2)**2*(x_pp*y_p*(x**2-y**2+y_p**2)+x_p*y_pp*(-x**2+y**2+x_p**2))
     return psip
+
+#Fields for a Gaussian beam
+def z(x, y, xp, yp):
+    return ((x**2-y**2-cp(xp, yp)**2)**2+4*x**2*y**2)**(1/4)
+
+def ebx(nb, x, y, xp, yp, threshold=1e-8):
+    inside = x ** 2 - y ** 2 + z(x, y, xp, yp) ** 2 - cp(xp, yp) ** 2
+
+    valid_mask = inside >= threshold
+
+    result = np.zeros_like(inside)
+
+    valid_inside = inside[valid_mask]
+    result[valid_mask] = nb * xp * yp / cp(xp, yp) ** 2 * (
+                x[valid_mask] - np.sign(x[valid_mask]) * np.sqrt((valid_inside) / 2))
+
+    return result
+
+def eby(nb, x, y, xp, yp, threshold=1e-8):
+    inside = y ** 2 - x ** 2 + z(x, y, xp, yp) ** 2 + cp(xp, yp) ** 2
+
+    # Create a mask for where 'inside' is above the threshold
+    valid_mask = inside >= threshold
+
+    # Initialize the result array with zeros
+    result = np.zeros_like(inside)
+
+    # Only perform the calculation where 'inside' is valid
+    valid_inside = inside[valid_mask]
+    result[valid_mask] = nb * xp * yp / cp(xp, yp) ** 2 * (
+                np.sign(y[valid_mask]) * np.sqrt((valid_inside) / 2) - y[valid_mask])
+
+    return result
     
-# field from the ion column
+#Fields from the ion column
 def eix(x, y, x_p, y_p):
     return -x*y_p/(x_p+y_p)
 
 def eiy(x, y, x_p, y_p):
     return -y*x_p/(x_p+y_p)
 
-def ebx(nb, x, y, xp, yp, threshold=1e-8):
-    inside = x**2 - y**2 + z(x, y, xp, yp)**2 - ce(xp, yp)**2
 
-    valid_mask = inside >= threshold
 
-    result = np.zeros_like(inside)
 
-    valid_inside = inside[valid_mask]
-    result[valid_mask] = nb*xp*yp/ce(xp, yp)**2*(x[valid_mask] - np.sign(x[valid_mask]) * np.sqrt((valid_inside)/2))
 
-    return result 
-    
-def eby(nb, x, y, xp, yp, threshold=1e-8):
-    inside = y**2 - x**2 + z(x, y, xp, yp)**2 + ce(xp, yp)**2
-    
-    # Create a mask for where 'inside' is above the threshold
-    valid_mask = inside >= threshold
-    
-    # Initialize the result array with zeros
-    result = np.zeros_like(inside)
-    
-    # Only perform the calculation where 'inside' is valid
-    valid_inside = inside[valid_mask]
-    result[valid_mask] = nb*xp*yp/ce(xp, yp)**2*(np.sign(y[valid_mask]) * np.sqrt((valid_inside)/2) - y[valid_mask])
-    
-    return result
+
 
 def parameters(n0, E, epsxn, epsyn, sigma_z, Q, z):
     """
@@ -93,10 +112,6 @@ def parameters(n0, E, epsxn, epsyn, sigma_z, Q, z):
     Q is the total charge of the beam, (C)
     z is the longitudinal position of the transverse slice, (kp-1)
     """
-    e0 = 1.602*10**(-19)
-    m0 = 9.109*10**(-31)
-    c = 299792458 
-    epsilon0 = 8.854*10**(-12)
     gamma = E/(5.11*10**5)
     wp = np.sqrt((n0*e0**2)/(m0*epsilon0))
     kp = wp/c
@@ -949,10 +964,31 @@ def ode_plasma(vars,zs,model,plasma_upramp_end,sigma,length,n_pe,gamma_b,ellipti
     return [dbeta_xdt, dalpha_xdt,dbeta_ydt,dalpha_ydt]
 
 
-def ode_plasma_estimate_ellipticity(vars, z, model, plasma_upramp_end, sigma, length, n_pe, gamma_b,
+def ode_plasma_estimate_ellipticity_adiabatic(vars, z, model, plasma_upramp_end, sigma, length, n_pe, gamma_b,
                                     ellipticity_interpolator, min_density):
     beta_x, alpha_x, beta_y, alpha_y = vars
 
+    # Estimate kbeta_x and kbeta_y using the new functions
+    k_x = kbeta_x_estimate(z, model, plasma_upramp_end, sigma, length, n_pe, gamma_b, ellipticity_interpolator,
+                           min_density)
+    k_y = kbeta_y_estimate(z, model, plasma_upramp_end, sigma, length, n_pe, gamma_b, ellipticity_interpolator,
+                           min_density)
+
+    dbeta_xdt = -2 * alpha_x
+    dbeta_ydt = -2 * alpha_y
+    dalpha_xdt = -(1 + (-alpha_x) ** 2) / beta_x + (k_x ** 2) * beta_x
+    dalpha_ydt = -(1 + (-alpha_y) ** 2) / beta_y + (k_y ** 2) * beta_y
+
+    return [dbeta_xdt, dalpha_xdt, dbeta_ydt, dalpha_ydt]
+
+def ode_plasma_estimate_ellipticity_corrected(vars, emit_nx, emit_ny, z, model, plasma_upramp_end, sigma, length, n_pe, gamma_b,
+                                     ,min_density):
+    beta_x, alpha_x, beta_y, alpha_y = vars
+    sigma_x = pf.sigma_beam(beta_x,emit_nx,gamma_b)
+    sigma_y = pf.sigma_beam(beta_x, emit_ny, gamma_b)
+    density_value = pf.plasma_density(z, model, plasma_upramp_end, sigma, length)
+    xp, yp, ellipticity = pf.optimize_boundary_parameters_single_new(density_value * n_pe, E, sigma_x,
+                                                                          sigma_y, sigma_z, Q, 0)
     # Estimate kbeta_x and kbeta_y using the new functions
     k_x = kbeta_x_estimate(z, model, plasma_upramp_end, sigma, length, n_pe, gamma_b, ellipticity_interpolator,
                            min_density)
